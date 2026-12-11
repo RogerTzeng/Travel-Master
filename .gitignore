@@ -1,0 +1,27 @@
+# 相依套件與 build 產物
+node_modules/
+client/dist/
+client/dist-cvm/
+server/dist/
+.space-build/
+.space-build-cvm/
+*.tsbuildinfo
+audits/
+
+# 資料庫與使用者資料（永不進 repo）
+app.db
+app.db-shm
+app.db-wal
+blobs/
+DATA-PLAN.md
+icon.webp
+.xmds-icon
+.harness/
+
+# 密鑰與環境設定
+.env
+.env.*
+*.pem
+*.key
+credentials*
+*secret*
