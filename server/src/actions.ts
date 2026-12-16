@@ -3,11 +3,15 @@
 // Read path: listDeals serves the stored deal set plus the refresh status.
 // Refresh path: refreshDeals starts a background research agent
 // (startBackgroundRefresh + ctx.agent.spawnTask) that searches the web for
-// current Taiwan-origin deals and, for each deal's travel month, what is fun
-// or worth seeing at the destination; the agent reports back through
-// saveDeals, which validates, owns any destination photo bytes as blobs, and
-// swaps the stored set via finishBackgroundRefresh — so a failed or empty
-// research run keeps the previous deals and records why.
+// current Taiwan-origin deals, verifies each candidate route's live
+// roundtrip price on Google Flights, and, for each deal's travel month,
+// researches what is fun or worth seeing at the destination; the agent
+// reports back through saveDeals, which validates (including that a claimed
+// Google Flights price carries a real Google Flights URL), records the
+// checked price into price_history for the recent-median baseline, owns any
+// destination photo bytes as blobs, and swaps the stored set via
+// finishBackgroundRefresh — so a failed or empty research run keeps the
+// previous deals and records why.
 
 import {
 defineAction,
@@ -24,9 +28,16 @@ import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 
 const DEALS_REFRESH = "deals";
-const BIG_DISCOUNT_PCT = 30;
+// Newsletter trigger (user decision 2026-12-16: 「用中位數然後改成8折」):
+// a deal qualifies when its verified Google Flights price is at or below
+// 8 fold (80%) of the route's recent-median baseline, i.e. at least 20%
+// below the median. The threshold lives in newsletter_settings so the user
+// can adjust it; this constant is the default / stored is_big basis.
+const MEDIAN_TRIGGER_PCT = 20;
+// Minimum prior daily Google Flights samples before a route's median is
+// trusted as the trigger baseline.
+const MEDIAN_MIN_SAMPLES = 3;
 const NEWSLETTER_SEND_TIME = "07:00";
-// 設定範本：部署時換成你自己的寄件信箱（repo 內不放真實信箱）。
 const NEWSLETTER_SENDER = "旅遊達人電子報 <newsletter@example.com>";
 
 const newsletterSettingsOut = z.object({
@@ -60,7 +71,7 @@ async function getNewsletterSettings(
   if (row) return row;
   const [inserted] = await db
     .insert(schema.newsletterSettings)
-    .values({ id: 1, enabled: 1, minDiscountPct: 30 })
+    .values({ id: 1, enabled: 1, minDiscountPct: MEDIAN_TRIGGER_PCT })
     .returning();
   if (!inserted) throw new Error("電子報設定建立失敗，請再試一次。");
   return inserted;
@@ -75,12 +86,28 @@ function toSettingsOut(row: NewsletterSettingsRow): z.infer<typeof newsletterSet
   };
 }
 
-/** Newsletter rule: source-stated typical price AND discount strictly above the threshold. */
+/**
+ * Newsletter rule (median trigger): the route has a recent-median baseline
+ * from at least MEDIAN_MIN_SAMPLES prior daily Google Flights checks, this
+ * deal has a verified Google Flights price (real Google Flights URL — the
+ * same price basis as the median samples, so the comparison is honest),
+ * and that price is at or below (100 - minDiscountPct)% of the median.
+ * Default minDiscountPct = 20, i.e. at or below 8 fold of the median.
+ * The source-stated typical price no longer gates the email; it is shown
+ * as information only when a source happens to state one.
+ */
 function isNewsletterEligible(
-  row: { typicalPriceTwd: number | null; discountPct: number | null },
+  row: {
+    medianPriceTwd: number | null;
+    medianSampleCount: number;
+    gfPriceTwd: number | null;
+    gfUrl: string | null;
+  },
   minDiscountPct: number,
 ): boolean {
-  return row.typicalPriceTwd != null && row.discountPct != null && row.discountPct > minDiscountPct;
+  if (row.medianPriceTwd == null || row.medianSampleCount < MEDIAN_MIN_SAMPLES) return false;
+  if (row.gfPriceTwd == null || !row.gfUrl || !isGoogleFlightsUrl(row.gfUrl)) return false;
+  return row.gfPriceTwd * 100 <= row.medianPriceTwd * (100 - minDiscountPct);
 }
 
 function taipeiDateLabel(date: Date): string {
@@ -237,6 +264,17 @@ const dealOut = z.object({
   imageCaption: z.string().nullable(),
   imageMatches: z.string().nullable(),
   foods: z.array(foodOut),
+  // Google Flights live check + recent-median baseline (see schema.ts).
+  gfPriceTwd: z.number().nullable(),
+  gfAirline: z.string().nullable(),
+  gfDepartDate: z.string().nullable(),
+  gfReturnDate: z.string().nullable(),
+  gfUrl: z.string().nullable(),
+  gfNote: z.string().nullable(),
+  gfCheckedAt: z.string().nullable(),
+  medianPriceTwd: z.number().nullable(),
+  medianSampleCount: z.number(),
+  discountVsMedianPct: z.number().nullable(),
   favorite: z.boolean(),
   foundAt: z.string(),
   newsletterEligible: z.boolean(),
@@ -268,6 +306,18 @@ const dealIn = z.object({
   imageCaption: z.string().max(160).nullable().optional(),
   imageMatches: z.string().max(200).nullable().optional(),
   foods: z.array(foodIn).max(4).default([]),
+  // Google Flights live price check: gfPriceTwd (cheapest roundtrip
+  // tax-included TWD price actually seen on Google Flights for this route)
+  // and gfUrl (the Google Flights search-results URL, copied verbatim) are
+  // required together — saveDeals drops the whole gf_* group when either is
+  // missing or gfUrl is not a Google Flights page. Leave all gf_* empty when
+  // the route could not be checked; never copy the source price into them.
+  gfPriceTwd: z.number().int().positive().max(10_000_000).nullable().optional(),
+  gfAirline: z.string().max(60).nullable().optional(),
+  gfDepartDate: z.string().max(20).nullable().optional(),
+  gfReturnDate: z.string().max(20).nullable().optional(),
+  gfUrl: z.string().url().max(3000).nullable().optional(),
+  gfNote: z.string().max(240).nullable().optional(),
 });
 
 type DealRow = typeof schema.deals.$inferSelect;
@@ -297,12 +347,49 @@ function hasVerifiedImage(row: DealRow): boolean {
   return pool.includes(row.imageMatches);
 }
 
+/**
+ * A claimed Google Flights price counts only with a real Google Flights
+ * search URL (google.* host, /travel/flights path) copied from the page the
+ * research agent actually read. Anything else drops the whole gf_* group,
+ * so a price can never be labeled Google Flights without the check.
+ */
+function isGoogleFlightsUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return (
+      /^([a-z0-9-]+\.)*google\.(com|com\.tw|co\.[a-z]{2}|[a-z]{2})$/.test(parsed.hostname) &&
+      parsed.pathname.startsWith("/travel/flights")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function medianOf(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const upper = sorted[mid] ?? 0;
+  if (sorted.length % 2 === 1) return upper;
+  return Math.round(((sorted[mid - 1] ?? upper) + upper) / 2);
+}
+
+/** Asia/Taipei calendar-day key (YYYY-MM-DD) for one-history-row-per-day. */
+function taipeiDateKey(date: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Taipei",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
 async function toDealOut(
   ctx: Ctx,
   row: DealRow,
   opts?: { minDiscountPct?: number; sentKeys?: Set<string> },
 ): Promise<z.infer<typeof dealOut>> {
   const verified = hasVerifiedImage(row);
+  const gfVerified = row.gfPriceTwd != null && !!row.gfUrl && isGoogleFlightsUrl(row.gfUrl);
   return {
     id: row.id,
     origin: row.origin,
@@ -313,7 +400,9 @@ async function toDealOut(
     priceNote: row.priceNote,
     typicalPriceTwd: row.typicalPriceTwd,
     discountPct: row.discountPct,
-    isBig: row.isBig === 1,
+    // 大折扣 badge follows the live median trigger, not the stored flag, so
+    // it always matches the configured threshold.
+    isBig: isNewsletterEligible(row, opts?.minDiscountPct ?? MEDIAN_TRIGGER_PCT),
     travelMonth: row.travelMonth,
     travelWindow: row.travelWindow,
     bookBy: row.bookBy,
@@ -326,9 +415,22 @@ async function toDealOut(
     imageCaption: verified ? row.imageCaption : null,
     imageMatches: verified ? row.imageMatches : null,
     foods: parseFoods(row.foods ?? "[]", row.destination),
+    // Re-check the Google Flights binding on read, same as the photo rule.
+    gfPriceTwd: gfVerified ? row.gfPriceTwd : null,
+    gfAirline: gfVerified ? row.gfAirline : null,
+    gfDepartDate: gfVerified ? row.gfDepartDate : null,
+    gfReturnDate: gfVerified ? row.gfReturnDate : null,
+    gfUrl: gfVerified ? row.gfUrl : null,
+    gfNote: gfVerified ? row.gfNote : null,
+    gfCheckedAt: gfVerified && row.gfCheckedAt ? row.gfCheckedAt.toISOString() : null,
+    medianPriceTwd: row.medianPriceTwd,
+    medianSampleCount: row.medianSampleCount,
+    // Only meaningful against a verified Google Flights price (same basis
+    // as the median samples); hide legacy source-price-based values.
+    discountVsMedianPct: gfVerified ? row.discountVsMedianPct : null,
     favorite: row.favorite === 1,
     foundAt: row.foundAt.toISOString(),
-    newsletterEligible: isNewsletterEligible(row, opts?.minDiscountPct ?? 30),
+    newsletterEligible: isNewsletterEligible(row, opts?.minDiscountPct ?? MEDIAN_TRIGGER_PCT),
     newsletterSent: opts?.sentKeys ? opts.sentKeys.has(row.routeKey) : false,
   };
 }
@@ -336,7 +438,7 @@ async function toDealOut(
 export const Actions = {
   listDeals: defineAction({
     description:
-      "Lists the stored Taiwan-departure flight deals (biggest discounts first) with each destination's highlights for its travel month, a verified photo only when it depicts one of that deal's own highlights/sights (imageSubject/imageCaption/imageMatches; otherwise imageUrl is null), 3-4 itinerary-paired local foods per deal, each a concrete verified shop (foods: name, area, nearSight, mealTime, pairing, shopName (original + Chinese), openingHours incl. closed days, mapsUrl Google Maps link, verified-only priceBand, spice/ingredient note, isSeasonal), the user's watchlist and starred deals, the deal-refresh status, and the email newsletter state: settings, which deals qualify for the next email and whether they were already sent, counts, and the recent newsletter issue archive.",
+      "Lists the stored Taiwan-departure flight deals (furthest below the recent median first), each with its Google Flights live price check when the daily research verified one (gfPriceTwd cheapest roundtrip tax-included TWD price actually seen on Google Flights, gfAirline, gfDepartDate/gfReturnDate, gfUrl the Google Flights search link, gfNote, gfCheckedAt; all null when the route could not be checked — never backfilled from the source price), the route's recent-median baseline from prior days' Google Flights checks (medianPriceTwd + medianSampleCount, set only with at least 3 prior samples, and signed discountVsMedianPct computed from the verified Google Flights price; this is our own accumulated baseline, not a source-stated regular price, and it is the newsletter trigger: newsletterEligible/isBig mean the Google Flights price is at or below the configured fold of the median — settings.minDiscountPct percent below it, default 20 = 8 fold), each destination's highlights for its travel month, a verified photo only when it depicts one of that deal's own highlights/sights (imageSubject/imageCaption/imageMatches; otherwise imageUrl is null), 3-4 itinerary-paired local foods per deal, each a concrete verified shop (foods: name, area, nearSight, mealTime, pairing, shopName (original + Chinese), openingHours incl. closed days, mapsUrl Google Maps link, verified-only priceBand, spice/ingredient note, isSeasonal), the user's watchlist and starred deals, the deal-refresh status, and the email newsletter state: settings, which deals qualify for the next email and whether they were already sent, counts, and the recent newsletter issue archive.",
     request: z.object({
       limit: z.number().int().positive().max(100).default(50),
     }),
@@ -360,7 +462,7 @@ export const Actions = {
       const rows = await db
         .select()
         .from(schema.deals)
-        .orderBy(desc(schema.deals.favorite), desc(schema.deals.isBig), desc(schema.deals.discountPct), desc(schema.deals.foundAt))
+        .orderBy(desc(schema.deals.favorite), desc(schema.deals.discountVsMedianPct), desc(schema.deals.foundAt))
         .limit(args.limit);
       const watch = await db.select().from(schema.watchlist).orderBy(asc(schema.watchlist.id));
       const issueRows = await db
@@ -391,7 +493,7 @@ export const Actions = {
 
   refreshDeals: defineAction({
     description:
-      "Starts a background research pass for current flight deals departing from Taiwan; results arrive through saveDeals and the stored deals update when the research finishes.",
+      "Starts a background research pass for current flight deals departing from Taiwan, including a Google Flights live price check for each candidate route; results arrive through saveDeals and the stored deals update when the research finishes. This is the action the daily 06:30 schedule runs.",
     request: z.object({}),
     response: z.object({ status: refreshStatusSchema }),
     async handler(ctx) {
@@ -407,6 +509,7 @@ export const Actions = {
           "你是一位台灣機票獵人。請上網研究「現在」從台灣出發（台北桃園/松山、高雄、台中、台南等台灣機場）的機票大折扣，並把成果透過 saveDeals 動作回傳。",
           watchNote,
           "研究方式：用 web search 與開頁閱讀台灣機票優惠整理站（例如 heywakeup.com.tw 的機票優惠整理、the-frequent-traveler.com.tw 的每日便宜機票排行榜）與各航空公司官網促銷頁（虎航、樂桃、酷航、捷星、星宇、長榮、華航、國泰等），只收錄同時滿足以下條件的優惠：(1) 台灣出發；(2) 有具體價格（新台幣）或明寫的折扣幅度；(3) 有可出發的旅遊期間或月份；(4) 促銷仍在販售期內或即將開賣。過期促銷、只有模糊形容（例如只寫「下殺」卻沒有數字）的不要收。",
+          "Google Flights 即時查價（使用者要求加入每日更新，這是硬步驟，不是選配）：候選優惠找齊後，逐筆到 Google Flights 查即時價格再回傳。做法：打開 Google Flights（google.com/travel/flights），以該筆的出發城市/機場 → destination 搜尋來回、1 位成人、經濟艙、幣別台幣（TWD）；travelWindow 有明確出發/回程日期就用那組日期，只有月份就用 Google Flights 的日期格/價格日曆挑該旅遊月份裡最便宜的來回日期組合（停留天數與來源相近即可）。記錄查到的最便宜合理來回含稅總價：gfPriceTwd（台幣整數，照頁面顯示；頁面顯示外幣就先把幣別切換為 TWD 再讀，不要自己換算）、gfAirline（這個價格的航空公司）、gfDepartDate 與 gfReturnDate（YYYY-MM-DD）、gfUrl（你實際看到這個價格的那個 Google Flights 搜尋結果頁 URL，逐字照抄瀏覽器網址列）、gfNote（直飛或轉機次數；Google Flights 若顯示價格提示（例如「目前價格偏低」或通常價格範圍）照頁面寫進來；都沒有就留空）。硬規則：gfPriceTwd 與 gfUrl 必須同時填，saveDeals 會檢查 gfUrl 確實是 Google Flights 頁面，缺一或不是就整組丟棄；查不到（頁面被擋、該航線查無航班、價格沒有顯示）就五個 gf 欄位全部留空，絕對不要拿來源價格、其他網站價格或印象編造 Google Flights 價格。來源價格與 Google Flights 價格不同是正常的，兩者都照實填、不要互相覆蓋；若 Google Flights 查到的最便宜價格明顯高於來源價（高出三成以上），在 gfNote 加註「Google Flights 查到的最低價明顯高於來源價，來源價可能已售完或有限定條件」。回傳的每一筆都要查（最多 12 筆）；時間有限時優先查追蹤目的地與折扣最大的，查不完的留空、不要猜。查到的 Google Flights 價格會被累積成同航線的近期中位價基準，而且電子報觸發就是拿這個即時價跟中位價比（低於或等於中位價 8 折就寄信），所以價格與日期務必照實，不要挑異常低、實際訂不到的價格，也不要為了湊折扣壓低價格。",
           "每一筆優惠請填：origin（出發地，如「台北桃園」）、destination（目的地城市）、country（國家）、airline（航空公司，不確定留空）、priceTwd（台幣價格，只有來源明寫才填）、priceNote（價格基礎，照來源寫法，例如「來回含稅」「單程未稅」「來回未稅」）、typicalPriceTwd（來源有提到平常/原價才填）、discountPct（來源明寫折扣百分比才填）、travelMonth（旅遊月份，格式 YYYY-MM）、travelWindow（可出發期間文字，照來源）、bookBy（訂票截止，照來源）、sourceUrl（你實際讀到這筆優惠的那一頁 URL，逐字照抄）、sourceName（來源站名）。travelWindow 請寫成一整段可讀的完整日期範圍（例如「2027/02/20 出發 → 02/27 回程」或來源寫的完整可出發區間），不要縮寫成看不懂的短碼；來源只給月份就照寫月份範圍，不要自己編日期。",
           "每筆優惠還要附 destination 在 travelMonth 當月的亮點：highlights 填 2–4 條該月份才有的好玩好看（祭典、季節景色、花季/楓紅/雪祭、展覽、市集等，要查證該月份確實有，不要把其他月份的活動搬過來），sights 填 2–4 個該目的地最值得看的景點。全部用繁體中文。",
           "每筆優惠還要附 foods「跟著行程吃」美食 3–4 樣（使用者要求美食要能搭上行程，而且必須具體到店家——不能只寫品項名稱）：每樣都必須是一間查證過的具體店家，以下欄位缺一不可，saveDeals 會丟棄缺 shopName 或 openingHours 的美食：(1) shopName（店名，原文＋中文並列，例如「スープカレーGARAKU（湯咖哩 GARAKU）」；只有中文通稱的店就寫中文名）；(2) openingHours（營業時間與休息日，必須照 Google Maps 或官網實際查證後照寫，例如「11:30–21:00（週三公休）」「09:00–18:00（無公休）」——沒查證到確切時間不要猜，換一間查得到的店）；(3) mapsUrl（這間店的 Google Maps 連結，固定用這個格式：https://www.google.com/maps/search/?api=1&query= 後面接「店名原文＋目的地城市」做 URL encode 的查詢字串，例如 query=%E3%82%B9%E3%83%BC%E3%83%97%E3%82%AB%E3%83%AC%E3%83%BCGARAKU%20%E6%9C%AD%E5%B9%8C；留空的話伺服器會用 shopName＋城市自動補上同格式連結）；(4) name（在這間店要吃的招牌料理名，繁體中文）。查證方式：用 web search 或 places 搜尋「景點附近＋料理」找到店家後，核對店名與營業時間確實存在且正確；查證不了的店就換一間，不要硬湊，也絕對不要編造店名或營業時間。其餘欄位：area（店在哪一區/哪個市場/老街/夜市）、nearSight（它靠近這筆的哪一個景點或祭典——逐字照抄 sights 或 highlights 其中一條，店必須真的在那附近或同動線上）、mealTime（適合哪一餐，只填：早餐/午餐/下午茶/晚餐/宵夜/點心 其中一個）、pairing（一句話寫明怎麼搭行程：例如「逛完大通公園雪祭會場回札幌站路上順路吃，熱湯正好暖身，步行動線不繞路」——要具體到順路程度與時機，不要只寫『很有名』）、isSeasonal（是否為 travelMonth 當月季節限定，是就 true，並在 pairing 或 note 裡點明限定原因）、note（辣度與特殊食材提醒，例如『湯咖哩可選辣度，含海鮮高湯』『含花生/蝦醬，過敏要注意』，沒有就留空）、priceBand（價位帶，只有查證過才填，寫明幣別與約略範圍）。優先順序：(1) 當月季節限定食材/限定料理的店；(2) 傳統市場、老街、夜市裡的老店；(3) 就在景點/祭典會場附近、不用專程繞路的代表店家。不要列跟行程景點完全無關、要專程跨區去吃的店。",
@@ -420,7 +523,7 @@ export const Actions = {
 
   saveDeals: defineAction({
     description:
-      "Saves the researched Taiwan-departure flight deals, replacing the previous non-starred deal set; starred deals and their stars carry over. Called by the background research task.",
+      "Saves the researched Taiwan-departure flight deals, replacing the previous non-starred deal set; starred deals and their stars carry over. A claimed Google Flights price is kept only with a real Google Flights URL, is recorded into the per-route price history (one sample per route per day), and each deal gets the route's recent-median baseline from prior samples (the newsletter trigger baseline: Google Flights price at or below 8 fold of the median by default). Called by the background research task.",
     request: z.object({
       deals: z.array(dealIn).min(1).max(12),
     }),
@@ -435,6 +538,22 @@ export const Actions = {
         seen.add(key);
         return true;
       });
+      // Prior Google Flights samples per route pair, for the recent-median
+      // baseline and the one-sample-per-route-per-day history rule. Today's
+      // own check never counts toward its own median.
+      const historyRows = await db.select().from(schema.priceHistory);
+      const samplesByPair = new Map<string, number[]>();
+      const pairsRecordedToday = new Set<string>();
+      const todayKey = taipeiDateKey(new Date());
+      for (const h of historyRows) {
+        if (taipeiDateKey(h.checkedAt) === todayKey) {
+          pairsRecordedToday.add(h.routePair);
+          continue;
+        }
+        const list = samplesByPair.get(h.routePair) ?? [];
+        list.push(h.priceTwd);
+        samplesByPair.set(h.routePair, list);
+      }
       // Own the destination photos: fetch bytes now, keep only the blob key.
       // Image-content binding is enforced here, not just in the prompt: a
       // photo is kept only when subject + caption are present AND
@@ -484,14 +603,40 @@ export const Actions = {
                 isSeasonal: f.isSeasonal === true,
               };
             });
+          // Google Flights binding, enforced like the photo rule: price and
+          // a real Google Flights URL together, or the whole group is null.
+          const gfVerified = d.gfPriceTwd != null && !!d.gfUrl && isGoogleFlightsUrl(d.gfUrl);
+          const routePair = `${d.origin}|${d.destination}`;
+          const priorSamples = samplesByPair.get(routePair) ?? [];
+          const medianPriceTwd =
+            priorSamples.length >= MEDIAN_MIN_SAMPLES ? medianOf(priorSamples) : null;
+          // The median comparison uses the verified Google Flights price
+          // only — the samples are Google Flights roundtrip tax-included
+          // prices, so comparing a source price (maybe one-way / tax
+          // excluded) against them could fake an 8-fold trigger.
+          const gfPrice = gfVerified ? (d.gfPriceTwd ?? null) : null;
           return {
             deal: d,
             routeKey: routeKeyOf(d),
+            routePair,
             imageBlobKey: imageVerified && d.imageUrl ? await storeImage(ctx, d.imageUrl, i) : null,
             imageSubject: imageVerified ? (d.imageSubject?.trim() ?? null) : null,
             imageCaption: imageVerified ? (d.imageCaption?.trim() ?? null) : null,
             imageMatches: imageVerified ? (d.imageMatches ?? null) : null,
             foods,
+            gfPriceTwd: gfVerified ? (d.gfPriceTwd ?? null) : null,
+            gfAirline: gfVerified ? (d.gfAirline?.trim() ? d.gfAirline.trim() : null) : null,
+            gfDepartDate: gfVerified ? (d.gfDepartDate?.trim() ? d.gfDepartDate.trim() : null) : null,
+            gfReturnDate: gfVerified ? (d.gfReturnDate?.trim() ? d.gfReturnDate.trim() : null) : null,
+            gfUrl: gfVerified ? (d.gfUrl ?? null) : null,
+            gfNote: gfVerified ? (d.gfNote?.trim() ? d.gfNote.trim() : null) : null,
+            medianPriceTwd,
+            medianSampleCount: priorSamples.length,
+            discountVsMedianPct:
+              medianPriceTwd != null && gfPrice != null
+                ? Math.round((1 - gfPrice / medianPriceTwd) * 100)
+                : null,
+            recordHistory: gfVerified && !pairsRecordedToday.has(routePair),
           };
         }),
       );
@@ -515,7 +660,14 @@ export const Actions = {
                 priceNote: row.deal.priceNote ?? null,
                 typicalPriceTwd: row.deal.typicalPriceTwd ?? null,
                 discountPct: pct,
-                isBig: pct != null && pct >= BIG_DISCOUNT_PCT ? 1 : 0,
+                // Stored flag mirrors the default median trigger (8 fold);
+                // reads recompute it against the configured threshold.
+                isBig:
+                  row.medianPriceTwd != null &&
+                  row.gfPriceTwd != null &&
+                  row.gfPriceTwd * 100 <= row.medianPriceTwd * (100 - MEDIAN_TRIGGER_PCT)
+                    ? 1
+                    : 0,
                 travelMonth: row.deal.travelMonth,
                 travelWindow: row.deal.travelWindow ?? null,
                 bookBy: row.deal.bookBy ?? null,
@@ -528,9 +680,37 @@ export const Actions = {
                 imageCaption: row.imageCaption,
                 imageMatches: row.imageMatches,
                 foods: JSON.stringify(row.foods),
+                gfPriceTwd: row.gfPriceTwd,
+                gfAirline: row.gfAirline,
+                gfDepartDate: row.gfDepartDate,
+                gfReturnDate: row.gfReturnDate,
+                gfUrl: row.gfUrl,
+                gfNote: row.gfNote,
+                gfCheckedAt: row.gfPriceTwd != null ? new Date() : null,
+                medianPriceTwd: row.medianPriceTwd,
+                medianSampleCount: row.medianSampleCount,
+                discountVsMedianPct: row.discountVsMedianPct,
                 favorite: starredKeys.has(row.routeKey) ? 1 : 0,
               });
             }),
+            // One Google Flights sample per route pair per day feeds the
+            // recent-median baseline; same-day repeats don't stack.
+            ...rows
+              .filter(
+                (row, index) =>
+                  row.recordHistory &&
+                  row.gfPriceTwd != null &&
+                  rows.findIndex((r) => r.routePair === row.routePair) === index,
+              )
+              .map((row) =>
+                db.insert(schema.priceHistory).values({
+                  routePair: row.routePair,
+                  origin: row.deal.origin,
+                  destination: row.deal.destination,
+                  priceTwd: row.gfPriceTwd ?? 0,
+                  source: "google_flights",
+                }),
+              ),
           ];
           const [first, ...rest] = statements;
           if (first) await db.batch([first, ...rest]);
@@ -583,7 +763,7 @@ export const Actions = {
 
   updateNewsletterSettings: defineAction({
     description:
-      "Updates the email newsletter subscription: whether the daily email is on, and the minimum discount percent (a deal also needs a source-stated typical price) for a deal to be emailed.",
+      "Updates the email newsletter subscription: whether the daily email is on, and the median-trigger threshold — how many percent below the route's recent-median baseline (from at least 3 prior daily Google Flights checks) the verified Google Flights price must be for a deal to be emailed. Default 20, i.e. at or below 8 fold of the median.",
     request: z.object({
       enabled: z.boolean(),
       minDiscountPct: z.number().int().min(10).max(80),
@@ -609,7 +789,7 @@ export const Actions = {
 
   sendNewsletterNow: defineAction({
     description:
-      "Manually sends the current email newsletter edition now: if there are new big-discount deals (source-stated typical price, discount above the configured threshold, not emailed before), it creates a pending issue and starts a background agent to email it to the user's verified mailbox and report back through confirmNewsletterSent. If there is nothing new to send, it records a skipped issue instead.",
+      "Manually sends the current email newsletter edition now: if there are new big-discount deals under the median trigger (verified Google Flights price at or below the configured fold of the route's recent-median baseline — default 8 fold, i.e. at least 20% below a median built from at least 3 prior daily checks — and not emailed before), it creates a pending issue and starts a background agent to email it to the user's verified mailbox and report back through confirmNewsletterSent. If there is nothing new to send, it records a skipped issue instead.",
     request: z.object({}),
     response: z.object({
       outcome: z.enum(["pending_send", "skipped"]),
@@ -627,7 +807,7 @@ export const Actions = {
       const rows = await db
         .select()
         .from(schema.deals)
-        .orderBy(desc(schema.deals.discountPct), desc(schema.deals.foundAt));
+        .orderBy(desc(schema.deals.discountVsMedianPct), desc(schema.deals.foundAt));
       const eligible = rows.filter(
         (r) => isNewsletterEligible(r, settings.minDiscountPct) && !sentKeys.has(r.routeKey),
       );
@@ -655,7 +835,7 @@ export const Actions = {
       const subject = buildNewsletterSubject(eligible, now);
       const top = eligible[0];
       const preheader = top
-        ? `${top.origin} → ${top.destination} 省 ${top.discountPct ?? ""}%，本期共 ${eligible.length} 筆新的大折扣。`
+        ? `${top.origin} → ${top.destination} Google Flights 即時價比近期中位價低 ${top.discountVsMedianPct ?? ""}%，本期共 ${eligible.length} 筆新的大折扣。`
         : `本期共 ${eligible.length} 筆新的大折扣。`;
       const snapshots = eligible.map((r) => ({
         routeKey: r.routeKey,
@@ -664,6 +844,9 @@ export const Actions = {
         country: r.country,
         priceTwd: r.priceTwd,
         discountPct: r.discountPct,
+        gfPriceTwd: r.gfPriceTwd,
+        medianPriceTwd: r.medianPriceTwd,
+        discountVsMedianPct: r.discountVsMedianPct,
         travelMonth: r.travelMonth,
       }));
       const [issue] = await db
@@ -694,8 +877,13 @@ export const Actions = {
           return [
             `第 ${i + 1} 筆：${r.origin} → ${r.destination}（${r.country}）`,
             `航空公司：${r.airline ?? "來源未註明"}`,
-            `價格：${r.priceTwd != null ? `NT$${r.priceTwd.toLocaleString("zh-TW")}` : "見來源"}${r.priceNote ? `（${r.priceNote}）` : ""}`,
-            `平常價：${r.typicalPriceTwd != null ? `NT$${r.typicalPriceTwd.toLocaleString("zh-TW")}` : "—"}；折扣：省 ${r.discountPct ?? "—"}%`,
+            `來源價格：${r.priceTwd != null ? `NT$${r.priceTwd.toLocaleString("zh-TW")}` : "見來源"}${r.priceNote ? `（${r.priceNote}）` : ""}${r.typicalPriceTwd != null ? `；來源明寫平常價 NT$${r.typicalPriceTwd.toLocaleString("zh-TW")}（省 ${r.discountPct ?? "—"}%）` : "；來源未明寫平常價，信裡不要寫原價"}`,
+            r.gfPriceTwd != null && r.gfUrl && isGoogleFlightsUrl(r.gfUrl)
+              ? `Google Flights 即時查價：NT$${r.gfPriceTwd.toLocaleString("zh-TW")}（來回含稅${r.gfAirline ? `，${r.gfAirline}` : ""}${r.gfDepartDate && r.gfReturnDate ? `，${r.gfDepartDate} 出發 → ${r.gfReturnDate} 回程` : ""}${r.gfCheckedAt ? `，${taipeiDateLabel(r.gfCheckedAt)} 查` : ""}）${r.gfNote ? `；備註：${r.gfNote}` : ""}；連結：${r.gfUrl}`
+              : `Google Flights 查價：本筆這次更新未查到即時價，信裡不要寫 Google Flights 價格`,
+            r.medianPriceTwd != null && r.discountVsMedianPct != null && r.gfPriceTwd != null
+              ? `觸發原因（中位價觸發）：近期中位價 NT$${r.medianPriceTwd.toLocaleString("zh-TW")}（我們每天 Google Flights 查價累積的近 ${r.medianSampleCount} 次中位數，不是來源原價，信裡必須這樣明標）；Google Flights 即時價約為中位價的 ${((r.gfPriceTwd / r.medianPriceTwd) * 10).toFixed(1)} 折，比中位價低 ${r.discountVsMedianPct}%`
+              : `近期中位價：樣本還不夠（已累積 ${r.medianSampleCount} 次查價），信裡不要寫中位價`,
             `旅遊月份：${r.travelMonth}；可出發期間：${r.travelWindow ?? "見來源"}；訂票截止：${r.bookBy ?? "見來源"}`,
             `當月亮點：${highlights.join("；") || "見來源"}`,
             `必看景點：${sights.join("、") || "見來源"}`,
@@ -713,7 +901,7 @@ export const Actions = {
           "你是 使用者 的旅遊達人 email 電子報編輯。使用者在旅遊達人 space 按了「立即寄送本期」，請把下面這一期電子報寄到他的已驗證 owner 信箱。",
           `寄件身分：Muse Mail（newsletter@example.com）。只寄給 使用者 本人，不要寄給其他任何人，不要附附件。`,
           `主旨必須逐字使用：${subject}`,
-          "內文用繁體中文，格式像電子報：開頭一句本期亮點；每筆優惠一節，含航線、航空公司、價格與含稅/未稅標示、平常價與折扣幅度、可出發期間、訂票截止、來源連結，以及目的地在旅遊當月的好玩好看與必看景點。版面硬規則（使用者用 iPhone 內建 Mail 閱讀，上一期旅遊期間被擠成直式一字一行，這是明確投訴）：全信單欄、全寬、由上往下堆疊；價格區塊與旅遊期間各佔一整行、絕對不要用左右雙欄表格或把旅遊期間塞進窄的側欄儲存格；旅遊期間用一整行完整呈現（例如獨立一行『旅遊期間：2027/02/20 出發 → 02/27 回程』），文字不准被壓縮成直式排列；內容寬度 100%（桌機才限制 640px）、左右間距約 20px，不要外層大留白。每節再加「跟著行程吃」小節，逐樣列出下面提供的美食，而且必須具體到店家（使用者明確要求，不能只寫品項）：店名、營業時間（含公休日）、Google Maps 連結（做成可點的連結，連結文字用店名或『Google Maps 看位置』）、招牌料理名、適合哪一餐、靠近哪個景點/祭典、怎麼順路搭進行程、當月季節限定標記、辣度/特殊食材提醒；下面資料標為『店家：無』的美食整樣不要寫進信裡；價位帶只有下面資料有寫（已查證）才可以寫，不要自己補店名、營業時間或價格。圖片規則（使用者特別要求）：只有下面標為『已驗證照片』的優惠才能放圖，且照片必須就是該筆介紹的那個祭典/景點本身，放圖時必須附上提供的圖說並標明對應哪一項介紹；標為不要放圖的優惠整節不要放任何照片，不要用 image search 找泛用風景圖充數——若要用新圖，必須用『目的地＋介紹的祭典/景點名稱』搜尋、逐張核對畫面就是介紹的東西、並加圖說，核對不了就不放。最後提醒價格與座位即時變動、訂票前到來源確認，並說明想調整頻率或停止可在 Muse 對話告訴 Muse。所有數字與連結只能用下面提供的資料，不要編造。",
+          "內文用繁體中文，格式像電子報：開頭一句本期亮點，並點明本期是中位價觸發（Google Flights 即時價低於或等於同航線近期中位價的設定折數，預設 8 折）；每筆優惠一節，含航線、航空公司、來源價格與含稅/未稅標示、Google Flights 即時查價、近期中位價與折數（明標中位價是我們每天查價累積的中位數、不是來源原價；來源有明寫平常價才另外寫）、可出發期間、訂票截止、來源連結，以及目的地在旅遊當月的好玩好看與必看景點。版面硬規則（使用者用 iPhone 內建 Mail 閱讀，上一期旅遊期間被擠成直式一字一行，這是明確投訴）：全信單欄、全寬、由上往下堆疊；價格區塊與旅遊期間各佔一整行、絕對不要用左右雙欄表格或把旅遊期間塞進窄的側欄儲存格；旅遊期間用一整行完整呈現（例如獨立一行『旅遊期間：2027/02/20 出發 → 02/27 回程』），文字不准被壓縮成直式排列；內容寬度 100%（桌機才限制 640px）、左右間距約 20px，不要外層大留白。每節在價格後加一行「Google Flights 即時查價」（下面資料有查到才寫：價格、來回含稅、航空公司、出發/回程日期、查價日期，並把 Google Flights 連結做成可點連結；標為未查到的整行不要寫、不要編造價格）；緊接著加一行觸發說明，照下面資料寫「近期中位價 NT$…（近 N 次查價累積）→ 即時價約 X.X 折、比中位價低 Y%」，並明標中位價是我們累積的查價中位數、不要冒充來源原價。每節再加「跟著行程吃」小節，逐樣列出下面提供的美食，而且必須具體到店家（使用者明確要求，不能只寫品項）：店名、營業時間（含公休日）、Google Maps 連結（做成可點的連結，連結文字用店名或『Google Maps 看位置』）、招牌料理名、適合哪一餐、靠近哪個景點/祭典、怎麼順路搭進行程、當月季節限定標記、辣度/特殊食材提醒；下面資料標為『店家：無』的美食整樣不要寫進信裡；價位帶只有下面資料有寫（已查證）才可以寫，不要自己補店名、營業時間或價格。圖片規則（使用者特別要求）：只有下面標為『已驗證照片』的優惠才能放圖，且照片必須就是該筆介紹的那個祭典/景點本身，放圖時必須附上提供的圖說並標明對應哪一項介紹；標為不要放圖的優惠整節不要放任何照片，不要用 image search 找泛用風景圖充數——若要用新圖，必須用『目的地＋介紹的祭典/景點名稱』搜尋、逐張核對畫面就是介紹的東西、並加圖說，核對不了就不放。最後提醒價格與座位即時變動、訂票前到來源確認，並說明想調整頻率或停止可在 Muse 對話告訴 Muse。所有數字與連結只能用下面提供的資料，不要編造。",
           `本期優惠資料：\n${dealText}`,
           `寄出並確認成功後：(1) 更新 ~/workspace/travel-newsletter/state.json，把這些優惠用「來源 URL＋航線＋價格＋旅遊期間」組成的穩定 key 從 pending 移到 sent（檔案或欄位不存在就建立）；(2) 呼叫本 space 的 confirmNewsletterSent 動作，參數 issueId = ${issue.id}。若寄送結果不確定，不要呼叫 confirmNewsletterSent，保留待確認狀態並說明原因。`,
         ].join("\n\n"),
@@ -768,7 +956,8 @@ export const Actions = {
             .values({
               routeKey: key,
               destination: deal?.destination ?? snap?.destination ?? key,
-              discountPct: deal?.discountPct ?? null,
+              // Ledger records the median-trigger discount (% below median).
+              discountPct: deal?.discountVsMedianPct ?? deal?.discountPct ?? null,
               issueId: issue.id,
               sentAt: now,
             })
@@ -784,7 +973,7 @@ export const Actions = {
 
   recordNewsletterSent: defineAction({
     description:
-      "Records a newsletter edition that the daily scheduled email agent already sent (via its state.json flow), so the in-space archive and dedupe ledger stay in sync. Idempotent: routes already recorded are skipped.",
+      "Records a newsletter edition that the daily scheduled email agent already sent (via its state.json flow), so the in-space archive and dedupe ledger stay in sync. Each deal's discountPct is its median-trigger discount (percent below the route's recent-median baseline). Idempotent: routes already recorded are skipped.",
     request: z.object({
       subject: z.string().min(1).max(300),
       deals: z

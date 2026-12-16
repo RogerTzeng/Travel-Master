@@ -10,6 +10,10 @@
 // issues is the archive of newsletter editions (draft / pending_send / sent /
 // skipped); sent_routes is the in-DB dedupe ledger of route keys already
 // emailed, mirroring the cron agent's state.json dedupe.
+// price_history: one row per route pair per day with the Google Flights
+// roundtrip price the daily research actually saw; saveDeals uses the prior
+// samples' median as the deal's 近期中位價 baseline (never presented as a
+// source-stated regular price).
 
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
@@ -57,8 +61,46 @@ export const deals = sqliteTable("deals", {
   // the research did not supply one. priceBand is filled only when the
   // research verified it.
   foods: text("foods").notNull().default("[]"),
+  // Google Flights live price check (user asked to add it to the daily
+  // update): the research agent opens Google Flights for this route and
+  // records the cheapest roundtrip tax-included TWD price it actually saw,
+  // with the search-results URL copied verbatim. saveDeals keeps the whole
+  // gf_* group only when gfPriceTwd is present AND gfUrl really is a Google
+  // Flights page; otherwise all gf_* stay null (never backfilled from the
+  // source price). gfNote carries 直飛/轉機 and any price insight Google
+  // Flights itself displayed.
+  gfPriceTwd: integer("gf_price_twd"),
+  gfAirline: text("gf_airline"),
+  gfDepartDate: text("gf_depart_date"),
+  gfReturnDate: text("gf_return_date"),
+  gfUrl: text("gf_url"),
+  gfNote: text("gf_note"),
+  gfCheckedAt: integer("gf_checked_at", { mode: "timestamp_ms" }),
+  // Recent-median baseline from price_history (prior days' Google Flights
+  // samples for the same origin|destination pair). Set only with >= 3 prior
+  // samples; discountVsMedianPct is signed (negative = above the median)
+  // and computed from the verified Google Flights price only (same basis
+  // as the samples). This median is the newsletter trigger baseline: a
+  // deal is emailed when its Google Flights price is at or below the
+  // configured fold of the median (default 8 fold = 20% below).
+  medianPriceTwd: integer("median_price_twd"),
+  medianSampleCount: integer("median_sample_count").notNull().default(0),
+  discountVsMedianPct: integer("discount_vs_median_pct"),
   favorite: integer("favorite").notNull().default(0),
   foundAt: integer("found_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const priceHistory = sqliteTable("price_history", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  // origin|destination (no travel month): the median baseline is per route.
+  routePair: text("route_pair").notNull(),
+  origin: text("origin").notNull(),
+  destination: text("destination").notNull(),
+  priceTwd: integer("price_twd").notNull(),
+  source: text("source").notNull().default("google_flights"),
+  checkedAt: integer("checked_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
 });
@@ -74,9 +116,11 @@ export const watchlist = sqliteTable("watchlist", {
 export const newsletterSettings = sqliteTable("newsletter_settings", {
   id: integer("id").primaryKey(),
   enabled: integer("enabled").notNull().default(1),
-  // Minimum discount (percent, strictly greater than) for a deal to qualify
-  // for the email. A deal also needs a source-stated typical price.
-  minDiscountPct: integer("min_discount_pct").notNull().default(30),
+  // Newsletter trigger: the deal's verified Google Flights price must be at
+  // least this percent below the route's recent-median baseline (which
+  // needs >= 3 prior daily samples). Default 20 = at or below 8 fold of
+  // the median, per the user's 2026-12-16 decision.
+  minDiscountPct: integer("min_discount_pct").notNull().default(20),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

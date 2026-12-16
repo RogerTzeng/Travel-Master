@@ -1,5 +1,5 @@
 {
-  "description": "A Taiwan-departure flight-deal email newsletter: tracks daily deals, and emails a new edition only when a new big discount appears, with each destination's seasonal highlights for its travel month.",
+  "description": "A Taiwan-departure flight-deal email newsletter: tracks daily deals with Google Flights live price checks, and emails a new edition only when a route's live price drops to 8 fold or below its recent-median baseline, with each destination's seasonal highlights for its travel month.",
   "entry": "client/dist/index.html",
   "name": "旅遊達人",
   "platformVersion": 33,

@@ -111,7 +111,8 @@ export function App() {
 
   const previewDeals = deals
     .filter((d) => d.newsletterEligible && !d.newsletterSent)
-    .sort((a, b) => (b.discountPct ?? 0) - (a.discountPct ?? 0));
+    .sort((a, b) => (b.discountVsMedianPct ?? 0) - (a.discountVsMedianPct ?? 0));
+  const medianReadyCount = deals.filter((d) => d.medianPriceTwd != null).length;
   const previewSubject = previewDeals[0]
     ? `✈️ 旅遊達人電子報｜${todayLabel()} 台灣出發大折扣：${previewDeals[0].destination}`
     : `✈️ 旅遊達人電子報｜${todayLabel()} 台灣出發大折扣`;
@@ -129,8 +130,10 @@ export function App() {
             有大折扣，才寄到你信箱
           </h1>
           <p className="mt-2 max-w-xl text-sm leading-relaxed text-[var(--dim)]">
-            每天早上先追蹤台灣出發的機票促銷；只有出現「來源有明寫平常價、折扣超過門檻」的新大折扣，
-            才會整理成一封電子報寄到你的已驗證信箱，附上目的地在旅遊當月的好玩好看和跟著行程吃的當地美食。
+            每天早上先追蹤台灣出發的機票促銷，每筆候選航線還會到 Google Flights 查一次即時來回含稅價，
+            兩個價格並列對照；查到的價格會累積成同航線的近期中位價（每天查價的中位數，至少累積 3 次才判斷）。
+            只有當 Google Flights 即時價低於或等於近期中位價的 {foldLabel(settings?.minDiscountPct ?? 20)}，
+            才算大折扣、整理成一封電子報寄到你的已驗證信箱，附上目的地在旅遊當月的好玩好看和跟著行程吃的當地美食。
             照片只放實際介紹的那個祭典或景點本身，對不上就不放圖。沒有新的大折扣，就不寄信打擾你。
           </p>
           <div className="mt-4 flex flex-wrap items-center gap-3">
@@ -183,7 +186,10 @@ export function App() {
                   </div>
                   <div className="flex gap-2">
                     <dt className="shrink-0 font-medium text-[var(--text)]">規則</dt>
-                    <dd>只寄新的大折扣；寄過的航線不重寄；沒有新的就不寄</dd>
+                    <dd>
+                      中位價觸發：Google Flights 即時價 ≤ 近期中位價 {foldLabel(settings.minDiscountPct)}
+                      （中位價為每天查價累積的中位數，至少 3 次才判斷）；寄過的航線不重寄；沒有新的就不寄
+                    </dd>
                   </div>
                 </dl>
               </div>
@@ -216,12 +222,13 @@ export function App() {
             </div>
 
             <div className="mt-4 flex flex-wrap items-center gap-2">
-              <span className="text-sm font-medium">大折扣門檻：折扣超過</span>
-              {[30, 40, 50].map((pct) => (
+              <span className="text-sm font-medium">大折扣門檻：即時價低於或等於中位價的</span>
+              {[10, 20, 30].map((pct) => (
                 <button
                   key={pct}
                   type="button"
                   aria-pressed={settings.minDiscountPct === pct}
+                  aria-label={`門檻 ${foldLabel(pct)}，比中位價低 ${pct}%`}
                   disabled={updateSettings.isPending}
                   onClick={() =>
                     updateSettings.mutate({ enabled: settings.enabled, minDiscountPct: pct })
@@ -233,16 +240,23 @@ export function App() {
                       : { border: "1px solid var(--border)", color: "var(--text)" }
                   }
                 >
-                  {pct}%
+                  {foldLabel(pct)}
+                  <span className="ml-1 text-xs font-medium opacity-80">省 {pct}%</span>
                 </button>
               ))}
-              <span className="text-sm text-[var(--dim)]">且來源有明寫平常價，才算一筆</span>
+              <span className="text-sm text-[var(--dim)]">且該航線已累積至少 3 次查價，才算一筆</span>
             </div>
 
             <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-1 border-t border-[var(--border)] pt-4 text-sm">
               <span>
                 待寄的新大折扣{" "}
                 <strong style={{ color: CORAL }}>{newsletter.unsentBigCount} 筆</strong>
+              </span>
+              <span className="text-[var(--dim)]">
+                目前 {medianReadyCount} 筆航線已有中位價可判斷
+                {deals.length > medianReadyCount
+                  ? `，其餘 ${deals.length - medianReadyCount} 筆還在累積查價`
+                  : ""}
               </span>
               <span className="text-[var(--dim)]">累計已寄出 {newsletter.totalSentCount} 筆航線</span>
               <span className="text-[var(--dim)]">
@@ -284,7 +298,9 @@ export function App() {
           <section aria-label="本期電子報預覽" className="mt-10">
             <h2 className="font-display text-xl font-bold">下一期電子報預覽</h2>
             <p className="mt-1 text-sm text-[var(--dim)]">
-              這就是下一封信的內容：只收還沒寄過、達到門檻的大折扣。每筆的照片都標了圖說與對應的介紹，
+              這就是下一封信的內容：只收還沒寄過、Google Flights 即時價低於或等於近期中位價{" "}
+              {foldLabel(settings?.minDiscountPct ?? 20)} 的大折扣。每筆都附 Google Flights 即時查價與連結，
+              照片都標了圖說與對應的介紹，
               旅遊期間整行完整列出；「跟著行程吃」附具體店家、營業時間與 Google Maps 連結，不只寫品項名。
             </p>
             {settings && !settings.enabled ? (
@@ -298,8 +314,9 @@ export function App() {
               <div className="mt-4 rounded-2xl bg-[var(--surface)] p-5 ring-1 ring-[var(--border)]">
                 <p className="font-bold">下一期暫時不會寄出</p>
                 <p className="mt-1 max-w-lg text-sm leading-relaxed text-[var(--dim)]">
-                  目前沒有「還沒寄過、折扣超過 {settings?.minDiscountPct ?? 30}% 且來源有明寫平常價」的新優惠，
-                  所以明天早上不會寄信。等出現新的大折扣，這裡會先出現預覽。
+                  目前沒有「還沒寄過、Google Flights 即時價低於或等於近期中位價{" "}
+                  {foldLabel(settings?.minDiscountPct ?? 20)}」的新優惠，所以明天早上不會寄信。
+                  中位價要先累積至少 3 次每日查價才會開始判斷；等出現新的大折扣，這裡會先出現預覽。
                 </p>
               </div>
             ) : (
@@ -317,8 +334,8 @@ export function App() {
                 <div className="px-5 py-5 sm:px-7 sm:py-6">
                   <p className="leading-relaxed">
                     早安，今天有 <strong style={{ color: CORAL }}>{previewDeals.length} 筆</strong>{" "}
-                    新的大折扣值得看——都是台灣出發、折扣超過 {settings?.minDiscountPct ?? 30}%
-                    且來源有明寫平常價的航線：
+                    新的大折扣值得看——都是台灣出發、Google Flights 即時價低於或等於同航線近期中位價{" "}
+                    {foldLabel(settings?.minDiscountPct ?? 20)} 的航線（中位價是我們每天查價累積的中位數）：
                   </p>
                   <div className="mt-5 space-y-6">
                     {previewDeals.map((deal, index) => (
@@ -356,6 +373,7 @@ export function App() {
             <p className="font-display text-2xl font-bold">還沒有抓到優惠</p>
             <p className="mt-2 max-w-md text-[var(--dim)]">
               點上面的「檢查最新優惠」，我會去查各航空公司和機票整理站正在賣的台灣出發低價票，
+              每筆再到 Google Flights 查即時來回含稅價對照，
               連同該月份目的地的好玩好看、與行程搭得上的當地美食一起整理進來；照片只用跟介紹吻合的那一張。
               每天也會自動查一次，有大折扣再寄成電子報。
             </p>
@@ -366,7 +384,10 @@ export function App() {
           <section className="mt-10">
             <h2 className="font-display text-xl font-bold">全部低價航線</h2>
             <p className="mt-1 text-sm text-[var(--dim)]">
-              達到寄信門檻的會標「會收進電子報」；已經寄過的會標「已寄過」，不會重複寄。
+              即時價低於或等於近期中位價 {foldLabel(settings?.minDiscountPct ?? 20)} 的會標「會收進電子報」；
+              已經寄過的會標「已寄過」，不會重複寄。
+              每筆的「Google Flights 查價」是更新當下實際查到的即時來回含稅價（附搜尋連結可點開確認），
+              跟來源價不同是正常的；中位價是同航線每天查價累積的中位數，累積滿 3 次開始對照與觸發判斷。
               有照片的卡片，圖說會寫明拍的是哪個景點或祭典；美食都排進「跟著行程吃」，
               每樣都是查證過的具體店家，附營業時間與 Google Maps 連結，照景點動線吃不繞路。
             </p>
@@ -521,6 +542,12 @@ function NewsletterBadge({ deal }: { deal: Deal }) {
   return null;
 }
 
+/** 20 (% below median) -> 「8 折」; 10 -> 「9 折」; 30 -> 「7 折」. */
+function foldLabel(minDiscountPct: number): string {
+  const fold = (100 - minDiscountPct) / 10;
+  return `${Number.isInteger(fold) ? fold : fold.toFixed(1)} 折`;
+}
+
 function monthLabel(travelMonth: string): string {
   const m = /^(\d{4})-(\d{1,2})/.exec(travelMonth);
   if (!m) return travelMonth;
@@ -588,9 +615,99 @@ function DealImage({
   );
 }
 
+function shortDate(ymd: string): string {
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(ymd);
+  return m ? `${Number(m[2])}/${Number(m[3])}` : ymd;
+}
+
+function GoogleFlightsLine({ deal }: { deal: Deal }) {
+  const fold =
+    deal.medianPriceTwd != null && deal.gfPriceTwd != null
+      ? ((deal.gfPriceTwd / deal.medianPriceTwd) * 10).toFixed(1)
+      : null;
+  const median =
+    deal.medianPriceTwd != null ? (
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        近期中位價 NT${deal.medianPriceTwd.toLocaleString("zh-TW")}（近 {deal.medianSampleCount}{" "}
+        次 Google Flights 查價累積的中位數）
+        {deal.discountVsMedianPct != null && fold != null ? (
+          <>
+            {" · 即時價約中位價 "}
+            <strong style={deal.newsletterEligible ? { color: CORAL } : undefined}>
+              {fold} 折
+            </strong>
+            {deal.discountVsMedianPct > 0
+              ? `，比中位價低 ${deal.discountVsMedianPct}%`
+              : deal.discountVsMedianPct < 0
+                ? `，比中位價高 ${Math.abs(deal.discountVsMedianPct)}%`
+                : "，與中位價相同"}
+            {deal.newsletterEligible && (
+              <strong style={{ color: CORAL }}> · 已達寄信門檻</strong>
+            )}
+          </>
+        ) : (
+          " · 這次未查到即時價，無法判斷是否達門檻"
+        )}
+      </p>
+    ) : deal.medianSampleCount > 0 ? (
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        近期中位價累積中：已查價 {deal.medianSampleCount} 次，滿 3 次開始對照與觸發判斷。
+      </p>
+    ) : (
+      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+        近期中位價累積中：這條航線還沒有查價紀錄，累積滿 3 次開始對照與觸發判斷。
+      </p>
+    );
+  if (deal.gfPriceTwd == null) {
+    return (
+      <div className="mt-2">
+        <p className="text-xs text-[var(--dim)]">
+          Google Flights：這次更新未查到即時價（每天更新時會逐筆查，查到就顯示在這裡）
+        </p>
+        {median}
+      </div>
+    );
+  }
+  return (
+    <div className="mt-3 rounded-lg bg-[var(--bg)] px-3 py-2">
+      <p className="flex flex-wrap items-baseline gap-x-2 text-sm">
+        <span className="font-bold">Google Flights 查價</span>
+        <span className="font-display text-xl font-black" style={{ color: CORAL }}>
+          NT${deal.gfPriceTwd.toLocaleString("zh-TW")}
+        </span>
+        <span className="text-xs text-[var(--dim)]">來回含稅</span>
+        {deal.gfUrl && (
+          <a
+            href={deal.gfUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="text-xs font-medium text-[var(--accent)] underline underline-offset-2"
+          >
+            在 Google Flights 看 ↗
+          </a>
+        )}
+      </p>
+      <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">
+        {[
+          deal.gfAirline,
+          deal.gfDepartDate && deal.gfReturnDate
+            ? `${shortDate(deal.gfDepartDate)} 出發 → ${shortDate(deal.gfReturnDate)} 回程`
+            : null,
+          deal.gfCheckedAt ? `${dateTimeLabel(deal.gfCheckedAt)} 查` : null,
+          deal.gfNote,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+      </p>
+      {median}
+    </div>
+  );
+}
+
 function DealBody({ deal }: { deal: Deal }) {
   return (
     <>
+      <GoogleFlightsLine deal={deal} />
       {deal.highlights.length > 0 && (
         <div className="mt-3">
           <p className="text-sm font-bold">{monthLabel(deal.travelMonth)}去正好</p>

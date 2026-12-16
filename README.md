@@ -2,21 +2,26 @@
 
 台灣出發機票優惠追蹤 + email 電子報。這是一個 [Muse](https://muse.ai) web artifact（space）的完整原始碼，放在這裡是為了讓兩位使用者的 Muse 能透過 GitHub branch + pull request 共同編輯。
 
-一句話：**每天追蹤台灣出發的機票促銷，只有出現「新的大折扣」時，才寄一封電子報到使用者信箱**；每筆優惠附上目的地在旅遊當月的好玩好看、與行程搭得上的當地美食店家。沒有新的大折扣，就不寄信打擾。
+一句話：**每天追蹤台灣出發的機票促銷，只有出現「Google Flights 即時價低於或等於同航線近期中位價 8 折」的新航線時，才寄一封電子報到使用者信箱**；每筆優惠附上目的地在旅遊當月的好玩好看、與行程搭得上的當地美食店家。沒有新的大折扣，就不寄信打擾。
 
 ## 目前功能
 
 ### 機票優惠追蹤
 - 追蹤台灣出發（台北桃園/松山、高雄、台中、台南等）的機票促銷，來源是台灣機票優惠整理站與各航空公司官網促銷頁，由背景研究 agent 上網查證後寫入（不編造價格、不收過期促銷）。
-- 每筆優惠顯示：航線（出發地 → 目的地/國家）、航空公司、價格（新台幣，含稅/未稅、來回/單程照來源標示，不擅自換算）、平常價與折扣幅度、旅遊月份與可出發期間（整行完整呈現）、訂票截止、來源連結。
+- 每筆優惠顯示：航線（出發地 → 目的地/國家）、航空公司、來源價格（新台幣，含稅/未稅、來回/單程照來源標示，不擅自換算）、旅遊月份與可出發期間（整行完整呈現）、訂票截止、來源連結。
+
+### Google Flights 每日查價與近期中位價（2026-12-16 新增）
+- 每日研究找到候選優惠後，逐筆到 **Google Flights** 查即時來回含稅價（TWD、1 位成人、經濟艙；用來源日期或該旅遊月份價格日曆的最便宜組合），與來源價並列顯示：即時價、航空公司、出發/回程日期、Google Flights 搜尋連結、直飛/轉機與價格提示、查價時間。
+- 查不到就整組留空並標示未查到，絕不拿來源價或其他網站價格冒充；後端 `saveDeals` 會驗證 `gfUrl` 確實是 Google Flights 頁面，否則整組 `gf_*` 欄位丟棄。
+- 查到的價格累積進 `price_history`（每航線每天一筆樣本）；滿 3 次樣本後顯示該航線的**近期中位價**與即時價相對中位價的折數，明標這是我們每天查價累積的中位數、不是來源原價。
 - 每筆附目的地在**旅遊當月**的亮點（祭典、季節景色、花季/楓紅/雪祭、市集等，查證該月份確實有）與必看景點。
 - 「檢查最新優惠」按鈕可手動觸發一次研究；研究失敗或查不到時保留舊資料並顯示狀態，不會清空。
 
 ### 每日排程與電子報
 - **每天 06:30（Asia/Taipei）**：自動 refresh 優惠（排程呼叫 `refreshDeals` action）。
 - **每天 07:00（Asia/Taipei）**：電子報檢查——只有出現新的大折扣才寄信；沒有新的就不寄。
-- **大折扣判定規則**：來源必須**明寫平常價/原價**，且折扣**嚴格大於門檻**（預設 >30%）。只有「下殺」字樣、沒有平常價的，不算大折扣、不寄信。
-- **訂閱開關與門檻**：space 內可暫停/恢復訂閱，門檻可選 **30% / 40% / 50%**。
+- **電子報觸發規則（中位價 8 折，2026-12-16 起）**：某航線的 Google Flights 即時價**低於或等於同航線近期中位價的設定折數**（預設 **8 折**，即比中位價低 20% 以上），且該航線已有至少 3 次每日查價樣本、這次沒寄過，才寄信。舊的「來源明寫平常價且省超過 30%」規則已廢止（主要來源 TFT 排行榜從不明寫平常價，舊規則永遠不觸發）；來源若有明寫平常價，仍會在信中另外標示，但不作為觸發依據。
+- **訂閱開關與門檻**：space 內可暫停/恢復訂閱，觸發折數可選 **9 折 / 8 折 / 7 折**（預設 8 折）。
 - **下一期預覽**：space 內即時顯示下一封信會收哪些航線、主旨與完整內容；沒有待寄的大折扣時明確顯示「下一期暫時不會寄出」。
 - **寄送紀錄**：每一期（已寄出/寄送中/未寄送/失敗）的主旨、時間、大折扣筆數與目的地都留檔可查。
 - **去重**：寄過的航線（routeKey = 出發地|目的地|旅遊月份）記入 dedupe 帳本，永不重寄。
@@ -60,7 +65,7 @@ client/
 server/
   src/actions.ts     # 全部 server actions（含研究/寄信 agent 的指令文字）
   src/schema.ts      # Drizzle schema
-drizzle/             # SQL migrations（0001–0005）
+drizzle/             # SQL migrations（0001–0007；0006 Google Flights 查價與 price_history，0007 中位價觸發門檻）
 space.json           # artifact metadata
 package.json         # 相依套件（@hatch/space-sdk 為 Muse runtime 套件）
 ```
@@ -69,12 +74,12 @@ package.json         # 相依套件（@hatch/space-sdk 為 Muse runtime 套件�
 
 | Action | 用途 |
 |---|---|
-| `listDeals` | 讀取優惠清單（折扣大到小）、watchlist、refresh 狀態、電子報設定/待寄筆數/寄送紀錄；圖片與美食在此做讀取端驗證 |
-| `refreshDeals` | 啟動背景研究 agent 查最新台灣出發優惠（含當月亮點、綁定照片、具體美食店家），結果經 `saveDeals` 回寫 |
-| `saveDeals` | 研究結果寫入：去重、圖片綁定驗證、美食具體店家驗證、照片存 blob、取代舊的非收藏優惠 |
+| `listDeals` | 讀取優惠清單（低於中位價越多越前面）、每筆的 Google Flights 即時查價與近期中位價對照、watchlist、refresh 狀態、電子報設定/待寄筆數/寄送紀錄；圖片與美食在此做讀取端驗證 |
+| `refreshDeals` | 啟動背景研究 agent 查最新台灣出發優惠，逐筆到 Google Flights 查即時來回含稅價（含當月亮點、綁定照片、具體美食店家），結果經 `saveDeals` 回寫 |
+| `saveDeals` | 研究結果寫入：去重、Google Flights URL 驗證與價格歷史累積、中位價基準計算、圖片綁定驗證、美食具體店家驗證、照片存 blob、取代舊的非收藏優惠 |
 | `toggleFavorite` | 星號收藏/取消 |
 | `addWatch` / `removeWatch` | watchlist 增刪 |
-| `updateNewsletterSettings` | 訂閱開關與大折扣門檻 |
+| `updateNewsletterSettings` | 訂閱開關與中位價觸發折數（9/8/7 折） |
 | `sendNewsletterNow` | 手動寄送本期：有待寄大折扣就建 pending issue 並啟動寄信 agent；沒有就記 skipped |
 | `confirmNewsletterSent` | 寄信 agent 確認寄出後回報：標記已寄出並寫入 dedupe 帳本 |
 | `recordNewsletterSent` | 每日排程寄信後回報紀錄，讓 space 內的紀錄與去重帳本同步（冪等） |
@@ -83,16 +88,17 @@ package.json         # 相依套件（@hatch/space-sdk 為 Muse runtime 套件�
 
 | 資料表 | 內容 |
 |---|---|
-| `deals` | 目前優惠集：航線、價格/平常價/折扣、旅遊月份與期間、當月亮點、景點、來源、綁定照片（blob key + subject/caption/matches）、美食 JSON、星號 |
+| `deals` | 目前優惠集：航線、來源價格、Google Flights 即時查價（`gf_*` 欄位群）、近期中位價與相對折數、旅遊月份與期間、當月亮點、景點、來源、綁定照片（blob key + subject/caption/matches）、美食 JSON、星號 |
+| `price_history` | 每航線每天一筆 Google Flights 查價樣本，用來算近期中位價基準 |
 | `watchlist` | 使用者追蹤的目的地 |
-| `newsletter_settings` | 單例設定：訂閱開關、大折扣門檻 |
+| `newsletter_settings` | 單例設定：訂閱開關、中位價觸發折數 |
 | `newsletter_issues` | 每期電子報存檔：主旨、航線快照、筆數、狀態（draft/pending_send/sent/skipped/failed）、寄送時間 |
 | `newsletter_sent_routes` | 已寄航線 dedupe 帳本（routeKey 唯一） |
 
 ### 排程（不在 repo 內，由 Muse 排程管理）
 
 - 每日 06:30 Asia/Taipei：呼叫 `refreshDeals` 更新優惠。
-- 每日 07:00 Asia/Taipei：電子報 agent 讀 `listDeals`，依設定門檻篩出未寄過的新大折扣，有才寄信，寄後以 `recordNewsletterSent` 回報。
+- 每日 07:00 Asia/Taipei：電子報 agent 讀 `listDeals`，篩出 Google Flights 即時價低於或等於近期中位價設定折數（預設 8 折）、未寄過的新航線，有才寄信（信中明標中位價是累積查價中位數、不是來源原價），寄後以 `recordNewsletterSent` 回報。
 
 ## 兩位 Muse 共編流程
 
